@@ -7,7 +7,7 @@ import os
 import re
 import sys
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, ttk
 
 import openpyxl
 import xlrd
@@ -18,6 +18,12 @@ APP_NAME = "Simple Sheets"
 PAD_ROWS, PAD_COLS = 200, 26  # empty space shown beyond the data so you can type there
 STRUCTURAL_EVENTS = ("add_", "delete_", "move_", "sort_")
 NUM_RE = re.compile(r"^-?\d+(\.\d+)?$")
+
+# Dark theme colours
+BG, PANEL, FIELD = "#1e1e1e", "#252526", "#2d2d30"
+HOVER, BORDER = "#3e3e42", "#3f3f46"
+FG, MUTED = "#e4e4e4", "#a0a0a0"
+ACCENT, SELECT = "#6aa2fc", "#264f78"
 
 
 # ---------------------------------------------------------------- helpers
@@ -150,6 +156,139 @@ def load_xlsx(path):
     return sheets, wb_formulas
 
 
+# ---------------------------------------------------------------- dark theme
+def enable_dark_native_ui():
+    """Ask Windows to draw its own popup menus and file dialogs dark (Windows 10 1903+)."""
+    try:
+        import ctypes
+        if sys.getwindowsversion().build >= 18362:
+            uxtheme = ctypes.WinDLL("uxtheme")
+            uxtheme[135](2)  # SetPreferredAppMode(ForceDark); only exported by ordinal
+            uxtheme[136]()  # FlushMenuThemes
+    except Exception:
+        pass
+
+
+def dark_title_bar(win):
+    try:
+        import ctypes
+        win.update_idletasks()
+        hwnd = ctypes.c_void_p(int(win.wm_frame(), 16))
+        on = ctypes.c_int(1)
+        # DWMWA_USE_IMMERSIVE_DARK_MODE is 20, or 19 on older Windows 10 builds
+        if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(on), 4):
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(on), 4)
+    except Exception:
+        pass
+
+
+def darken_open_menu():
+    """Paint the border of the popup menu now on screen; Tk can only colour its items."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class MENUINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.DWORD), ("fMask", wintypes.DWORD), ("dwStyle", wintypes.DWORD),
+                        ("cyMax", wintypes.UINT), ("hbrBack", ctypes.c_void_p),
+                        ("dwContextHelpID", wintypes.DWORD), ("dwMenuData", ctypes.c_void_p)]
+
+        user32, gdi32 = ctypes.WinDLL("user32"), ctypes.WinDLL("gdi32")
+        user32.FindWindowExW.restype = ctypes.c_void_p
+        user32.FindWindowExW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.LPCWSTR, wintypes.LPCWSTR]
+        user32.SendMessageW.restype = ctypes.c_void_p
+        user32.SendMessageW.argtypes = [ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p, ctypes.c_void_p]
+        user32.SetMenuInfo.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        user32.RedrawWindow.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT]
+        gdi32.GetStockObject.restype = ctypes.c_void_p
+        user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        me = ctypes.WinDLL("kernel32").GetCurrentThreadId()
+        hwnd = None
+        while True:
+            hwnd = user32.FindWindowExW(None, hwnd, "#32768", None)
+            if not hwnd:
+                return
+            if user32.GetWindowThreadProcessId(hwnd, None) != me:
+                continue  # another program's menu
+            hmenu = user32.SendMessageW(hwnd, 0x01E1, None, None)  # MN_GETHMENU
+            if hmenu:
+                black = gdi32.GetStockObject(4)  # BLACK_BRUSH: a stock brush, nothing to free
+                info = MENUINFO(ctypes.sizeof(MENUINFO), 0x2, 0, 0, black, 0, None)  # MIM_BACKGROUND
+                user32.SetMenuInfo(hmenu, ctypes.byref(info))
+                user32.RedrawWindow(hwnd, None, None, 0x0001 | 0x0004 | 0x0400 | 0x0100)
+    except Exception:
+        pass
+
+
+def apply_dark_style(root):
+    root.configure(bg=BG)
+    # Default for every menu, including the grid's own right-click menus
+    root.option_add("*Menu.postCommand", root.register(lambda: root.after(1, darken_open_menu)))
+    st = ttk.Style(root)
+    st.theme_use("clam")  # the native Windows themes ignore custom colours
+    st.configure(".", background=PANEL, foreground=FG, fieldbackground=FIELD, bordercolor=BORDER,
+                 lightcolor=PANEL, darkcolor=PANEL, troughcolor=BG, insertcolor=FG,
+                 selectbackground=SELECT, selectforeground="white", focuscolor=ACCENT)
+    st.map(".", foreground=[("disabled", MUTED)])
+    st.configure("TButton", background=FIELD, padding=(10, 3), relief="flat")
+    st.map("TButton", background=[("pressed", SELECT), ("active", HOVER)],
+           bordercolor=[("focus", ACCENT)])
+    st.configure("TEntry", padding=3)
+    st.map("TEntry", bordercolor=[("focus", ACCENT)], lightcolor=[("focus", FIELD)])
+    st.configure("Status.TLabel", foreground=MUTED)
+    st.configure("TNotebook", background=PANEL, tabmargins=(4, 2, 4, 0))
+    st.configure("TNotebook.Tab", background=PANEL, foreground=MUTED, padding=(12, 3))
+    st.map("TNotebook.Tab", background=[("selected", FIELD), ("active", HOVER)],
+           foreground=[("selected", FG), ("active", FG)], lightcolor=[("selected", ACCENT)])
+
+
+def dark_dialog(parent, text, buttons=(("OK", True),), cancel=None):
+    """Modal message box (the native one is always light). Returns the clicked button's value."""
+    win = tk.Toplevel(parent, bg=PANEL)
+    win.withdraw()
+    win.title(APP_NAME)
+    win.resizable(False, False)
+    result = [cancel]
+
+    def close(value):
+        result[0] = value
+        for w in blocked:  # re-enable first so focus goes back to our own window
+            w.attributes("-disabled", False)
+        win.destroy()
+
+    ttk.Label(win, text=text, wraplength=720, justify="left").pack(padx=20, pady=(18, 14), anchor="w")
+    row = ttk.Frame(win)
+    row.pack(padx=16, pady=(0, 14), anchor="e")
+    made = []
+    for label, value in buttons:
+        b = ttk.Button(row, text=label, underline=0 if len(buttons) > 1 else -1,
+                       command=lambda v=value: close(v))
+        b.pack(side="left", padx=4)
+        b.bind("<Return>", lambda e, v=value: close(v))
+        if len(buttons) > 1:
+            win.bind(f"<Key-{label[0].lower()}>", lambda e, v=value: close(v))
+        made.append(b)
+    win.bind("<Escape>", lambda e: close(cancel))
+    win.protocol("WM_DELETE_WINDOW", lambda: close(cancel))
+
+    win.update_idletasks()
+    top = parent.winfo_toplevel()
+    x = top.winfo_rootx() + (top.winfo_width() - win.winfo_reqwidth()) // 2
+    y = top.winfo_rooty() + (top.winfo_height() - win.winfo_reqheight()) // 3
+    win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+    win.transient(top)
+    dark_title_bar(win)  # after transient(), which recreates the native frame
+    win.deiconify()
+    blocked = {top, parent.nametowidget(".")}
+    for w in blocked:
+        w.attributes("-disabled", True)
+    win.grab_set()
+    made[0].focus_force()
+    win.bell()
+    parent.wait_window(win)
+    return result[0]
+
+
 # ---------------------------------------------------------------- app
 class App:
     def __init__(self, root, path=None):
@@ -168,10 +307,14 @@ class App:
         self._build_menu()
         self._build_toolbar()
 
-        self.sheet = Sheet(root, data=[[""]], theme="light blue", font=("Segoe UI", 10, "normal"),
+        self.sheet = Sheet(root, data=[[""]], theme="dark", font=("Segoe UI", 10, "normal"),
                            header_font=("Segoe UI", 10, "bold"), index_font=("Segoe UI", 10, "normal"),
                            default_column_width=110, to_clipboard_delimiter="\t",
-                           show_default_header_for_empty=True, show_default_index_for_empty=True)
+                           show_default_header_for_empty=True, show_default_index_for_empty=True,
+                           table_bg=BG, table_fg=FG, table_grid_fg=BORDER,
+                           table_editor_bg=FIELD, table_editor_fg=FG,
+                           header_bg=PANEL, header_grid_fg=BORDER, index_bg=PANEL, index_grid_fg=BORDER,
+                           top_left_bg=PANEL, outline_color=BORDER)
         self.sheet.enable_bindings("all")
         self.sheet.bind("<<SheetModified>>", self.on_modified)
         self.sheet.extra_bindings("cell_select", self.on_select)
@@ -180,13 +323,14 @@ class App:
         self.tabs = ttk.Notebook(root)
         self.tabs.pack(fill="x", side="bottom")
         self.tabs.bind("<<NotebookTabChanged>>", self.on_tab_changed)
-        self.status = ttk.Label(root, text="", anchor="w", padding=(6, 2))
+        self.status = ttk.Label(root, text="", anchor="w", padding=(6, 2), style="Status.TLabel")
         self.status.pack(fill="x", side="bottom")
 
         for key, fn in (("<Control-o>", self.open_file), ("<Control-s>", self.save),
                         ("<Control-Shift-S>", self.save_as), ("<Control-S>", self.save_as),
                         ("<Control-n>", self.new_file), ("<Control-f>", self.focus_find)):
-            root.bind_all(key, lambda e, f=fn: (f(), "break")[1])
+            # ignore shortcuts while a modal dialog is open
+            root.bind_all(key, lambda e, f=fn: (root.grab_current() or f(), "break")[1])
 
         if path:
             self.load(path)
@@ -195,16 +339,26 @@ class App:
 
     # ---------- UI
     def _build_menu(self):
-        m = tk.Menu(self.root)
-        f = tk.Menu(m, tearoff=0)
+        # Windows always draws the native menu bar light, so use a row of menu buttons instead.
+        bar = tk.Frame(self.root, bg=PANEL)
+        bar.pack(fill="x")
+
+        def menu(label):
+            mb = tk.Menubutton(bar, text=label, underline=0, bg=PANEL, fg=FG, activebackground=HOVER,
+                               activeforeground=FG, padx=8, pady=3, bd=0, highlightthickness=0)
+            mb.pack(side="left")
+            mb["menu"] = m = tk.Menu(mb, tearoff=0, bg=FIELD, fg=FG, activebackground=SELECT,
+                                     activeforeground="white", bd=0, relief="flat")
+            return m
+
+        f = menu("File")
         f.add_command(label="New", accelerator="Ctrl+N", command=self.new_file)
         f.add_command(label="Open...", accelerator="Ctrl+O", command=self.open_file)
         f.add_command(label="Save", accelerator="Ctrl+S", command=self.save)
         f.add_command(label="Save As...", accelerator="Ctrl+Shift+S", command=self.save_as)
         f.add_separator()
         f.add_command(label="Exit", command=self.on_close)
-        m.add_cascade(label="File", menu=f)
-        e = tk.Menu(m, tearoff=0)
+        e = menu("Edit")
         e.add_command(label="Copy whole sheet (for Google Sheets)", command=self.copy_all)
         e.add_command(label="Find...", accelerator="Ctrl+F", command=self.focus_find)
         e.add_separator()
@@ -212,15 +366,11 @@ class App:
         e.add_command(label="Insert column left", command=lambda: self.insert("col"))
         e.add_command(label="Delete selected rows", command=lambda: self.delete("row"))
         e.add_command(label="Delete selected columns", command=lambda: self.delete("col"))
-        m.add_cascade(label="Edit", menu=e)
-        s = tk.Menu(m, tearoff=0)
+        s = menu("Sheet")
         s.add_command(label="Add sheet", command=self.add_sheet)
         s.add_command(label="Rename sheet", command=self.rename_sheet)
-        m.add_cascade(label="Sheet", menu=s)
-        h = tk.Menu(m, tearoff=0)
+        h = menu("Help")
         h.add_command(label="Tips", command=self.show_help)
-        m.add_cascade(label="Help", menu=h)
-        self.root.config(menu=m)
 
     def _build_toolbar(self):
         bar = ttk.Frame(self.root, padding=(4, 4))
@@ -319,7 +469,8 @@ class App:
     def confirm_discard(self):
         if not self.dirty:
             return True
-        ans = messagebox.askyesnocancel(APP_NAME, "Save changes before continuing?")
+        ans = dark_dialog(self.root, "Save changes before continuing?",
+                          (("Yes", True), ("No", False), ("Cancel", None)))
         if ans is None:
             return False
         if ans:
@@ -357,7 +508,7 @@ class App:
                 sheets, self.wb = load_xlsx(path)
                 kind = "xlsx"
         except Exception as ex:
-            messagebox.showerror(APP_NAME, f"Could not open the file:\n\n{ex}")
+            dark_dialog(self.root, f"Could not open the file:\n\n{ex}")
             return
         finally:
             self.root.config(cursor="")
@@ -369,8 +520,8 @@ class App:
     def save(self):
         if not self.path or self.kind == "xls":
             if self.kind == "xls":
-                messagebox.showinfo(APP_NAME, "Old .xls files can't be written directly.\n"
-                                              "Please choose a name to save it as .xlsx (or .csv).")
+                dark_dialog(self.root, "Old .xls files can't be written directly.\n"
+                                       "Please choose a name to save it as .xlsx (or .csv).")
             return self.save_as()
         return self.write(self.path)
 
@@ -390,8 +541,8 @@ class App:
         try:
             if ext in (".csv", ".tsv", ".txt"):
                 if len(self.sheets) > 1:
-                    messagebox.showinfo(APP_NAME, f"CSV holds one sheet only. Saving the current sheet "
-                                                  f"'{self.sheets[self.current]['name']}'.")
+                    dark_dialog(self.root, f"CSV holds one sheet only. Saving the current sheet "
+                                           f"'{self.sheets[self.current]['name']}'.")
                 delim = self.csv_delim if self.kind == "csv" else ("\t" if ext == ".tsv" else ",")
                 enc = self.csv_encoding if self.kind == "csv" else "utf-8-sig"
                 with open(path, "w", newline="", encoding=enc) as fh:
@@ -399,11 +550,11 @@ class App:
             else:
                 self.write_xlsx(path)
         except PermissionError:
-            messagebox.showerror(APP_NAME, "Could not save: the file is open in another program, "
-                                           "or the folder is read-only.")
+            dark_dialog(self.root, "Could not save: the file is open in another program, "
+                                   "or the folder is read-only.")
             return False
         except Exception as ex:
-            messagebox.showerror(APP_NAME, f"Could not save:\n\n{ex}")
+            dark_dialog(self.root, f"Could not save:\n\n{ex}")
             return False
         new_kind = "csv" if ext in (".csv", ".tsv", ".txt") else "xlsx"
         if new_kind == "xlsx" and self.wb is None:
@@ -498,9 +649,10 @@ class App:
         self.update_title()
 
     def rename_sheet(self):
-        win = tk.Toplevel(self.root)
+        win = tk.Toplevel(self.root, bg=PANEL)
         win.title("Rename sheet")
         win.transient(self.root)
+        dark_title_bar(win)
         var = tk.StringVar(value=self.sheets[self.current]["name"])
         e = ttk.Entry(win, textvariable=var, width=30)
         e.pack(padx=12, pady=12)
@@ -512,7 +664,7 @@ class App:
             old = self.sheets[self.current]["name"]
             if new and new != old:
                 if any(s["name"] == new for s in self.sheets):
-                    messagebox.showerror(APP_NAME, "A sheet with that name already exists.", parent=win)
+                    dark_dialog(win, "A sheet with that name already exists.")
                     return
                 if self.wb is not None and old in self.wb.sheetnames:
                     self.wb[old].title = new
@@ -552,7 +704,7 @@ class App:
         self.set_status(f"'{self.find_var.get()}' not found")
 
     def show_help(self):
-        messagebox.showinfo(APP_NAME, (
+        dark_dialog(self.root, (
             "Editing\n"
             "  - Double-click or just start typing in a cell to edit it.\n"
             "  - Right-click for insert/delete rows and columns.\n"
@@ -578,8 +730,12 @@ def main():
         windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
         pass
+    enable_dark_native_ui()
     root = tk.Tk()
-    ttk.Style().theme_use("vista" if "vista" in ttk.Style().theme_names() else "clam")
+    root.withdraw()  # stay hidden until dark, so there is no white flash
+    apply_dark_style(root)
+    dark_title_bar(root)
+    root.deiconify()
     App(root, sys.argv[1] if len(sys.argv) > 1 else None)
     root.mainloop()
 
